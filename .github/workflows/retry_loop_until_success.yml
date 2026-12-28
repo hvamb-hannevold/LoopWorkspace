@@ -1,0 +1,78 @@
+name: Retry Loop until success
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 07, 10, 15 and 21 Norway time during winter (UTC+1)
+    - cron: '0 6,9,14,20 * * *'
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: loop-retry-controller
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Check Loop build, retry only if runner was missing
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check and trigger a new build if appropriate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          REPO: ${{ github.repository }}
+          SINCE: '2026-12-28T00:00:00Z'
+          DEADLINE: '2027-01-09T22:00:00Z'
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo '::error::Secret GH_PAT is missing.'
+            exit 1
+          fi
+
+          # Inspect completed runs since the current retry campaign began.
+          runs=$(gh run list --repo "$REPO" --workflow build_loop.yml --limit 80 \
+            --json databaseId,createdAt,status,conclusion,url)
+          recent=$(jq -c --arg since "$SINCE" \
+            '[.[] | select(.createdAt >= $since)] | sort_by(.createdAt) | reverse' <<< "$runs")
+
+          # Never launch another build once a successful build is found.
+          success_url=$(jq -r '[.[] | select(.status == "completed" and .conclusion == "success")][0].url // empty' <<< "$recent")
+          if [ -n "$success_url" ]; then
+            echo "Loop build SUCCEEDED: $success_url" >> "$GITHUB_STEP_SUMMARY"
+            gh workflow disable retry_loop_until_success.yml --repo "$REPO"
+            exit 0
+          fi
+
+          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          if [[ "$now" > "$DEADLINE" ]]; then
+            echo 'Deadline reached without a successful build. Check TestFlight and backup treatment plan.' >> "$GITHUB_STEP_SUMMARY"
+            gh workflow disable retry_loop_until_success.yml --repo "$REPO"
+            exit 0
+          fi
+
+          # Do not dispatch another build while one is queued or running.
+          if jq -e 'any(.[]; .status != "completed")' <<< "$recent" >/dev/null; then
+            echo 'A Loop build is already queued or running; skipping.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          last_run=$(jq -r '.[0].databaseId // empty' <<< "$recent")
+          if [ -n "$last_run" ]; then
+            # Only retry the known infrastructure failure: Build never got a Mac runner.
+            jobs=$(gh api "repos/$REPO/actions/runs/$last_run/jobs?per_page=100")
+            if ! jq -e '[.jobs[] | select(.name == "Build" and .status == "completed" and .conclusion == "cancelled" and (.runner_id == null or .runner_id == 0))] | length > 0' <<< "$jobs" >/dev/null; then
+              echo "::error::Last build did not have the expected missing-runner failure. Investigate: https://github.com/$REPO/actions/runs/$last_run"
+              echo 'Stopping automated retries to avoid masking real build/signing errors.' >> "$GITHUB_STEP_SUMMARY"
+              gh workflow disable retry_loop_until_success.yml --repo "$REPO"
+              exit 1
+            fi
+          fi
+
+          # Existing LoopWorkspace sometimes disables this workflow after runner failures.
+          gh workflow enable build_loop.yml --repo "$REPO"
+          gh workflow run build_loop.yml --repo "$REPO" --ref main
+          echo 'Started one new Loop build.' >> "$GITHUB_STEP_SUMMARY"
