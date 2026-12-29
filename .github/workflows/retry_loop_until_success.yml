@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   schedule:
     # 07, 10, 15 and 21 Norway time during winter (UTC+1)
-    - cron: '0 6,9,14,20 * * *'
+    - cron: '30 * * * *'
 
 permissions:
   actions: write
