@@ -13,8 +13,9 @@ concurrency:
 
 jobs:
   retry:
-    name: Check Loop build, retry only if runner was missing
+    name: Check Loop build and recover retryable infrastructure failures
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check and trigger a new build if appropriate
         shell: bash
@@ -24,52 +25,163 @@ jobs:
           SINCE: '2026-12-28T00:00:00Z'
           DEADLINE: '2027-01-09T22:00:00Z'
         run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo '::error::Secret GH_PAT is missing.'
-            exit 1
-          fi
+          node --input-type=commonjs - <<'NODE'
+          const { execFileSync } = require('node:child_process');
+          const { appendFileSync } = require('node:fs');
 
-          # Inspect completed runs since the current retry campaign began.
-          runs=$(gh run list --repo "$REPO" --workflow build_loop.yml --limit 80 \
-            --json databaseId,createdAt,status,conclusion,url)
-          recent=$(jq -c --arg since "$SINCE" \
-            '[.[] | select(.createdAt >= $since)] | sort_by(.createdAt) | reverse' <<< "$runs")
+          const STALE_MS = 60 * 60 * 1000;
 
-          # Never launch another build once a successful build is found.
-          success_url=$(jq -r '[.[] | select(.status == "completed" and .conclusion == "success")][0].url // empty' <<< "$recent")
-          if [ -n "$success_url" ]; then
-            echo "Loop build SUCCEEDED: $success_url" >> "$GITHUB_STEP_SUMMARY"
-            gh workflow disable retry_loop_until_success.yml --repo "$REPO"
-            exit 0
-          fi
+          async function retryLoop({ gh, summary, warn, now, sleep, repo, since, deadline }) {
+            const runPath = id => 'repos/' + repo + '/actions/runs/' + id;
+            const listRuns = () => JSON.parse(gh([
+              'run', 'list', '--repo', repo, '--workflow', 'build_loop.yml', '--limit', '80',
+              '--json', 'databaseId,createdAt,updatedAt,status,conclusion,url'
+            ]));
+            const getRun = id => JSON.parse(gh(['api', runPath(id)]));
+            const getJobs = id => JSON.parse(gh(['api', runPath(id) + '/jobs?per_page=100']));
+            const jobless = jobs => jobs.total_count === 0 && Array.isArray(jobs.jobs) && jobs.jobs.length === 0;
+            const active = runs => runs.filter(run => run.status !== 'completed');
+            const campaign = runs => runs
+              .filter(run => Date.parse(run.createdAt) >= Date.parse(since))
+              .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+            const stopRetry = () => gh(['workflow', 'disable', 'retry_loop_until_success.yml', '--repo', repo]);
+            const cancelledHere = new Set();
 
-          now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          if [[ "$now" > "$DEADLINE" ]]; then
-            echo 'Deadline reached without a successful build. Check TestFlight and backup treatment plan.' >> "$GITHUB_STEP_SUMMARY"
-            gh workflow disable retry_loop_until_success.yml --repo "$REPO"
-            exit 0
-          fi
+            function shouldStop(runs) {
+              const success = campaign(runs).find(run => run.status === 'completed' && run.conclusion === 'success');
+              if (success) {
+                summary('Loop build SUCCEEDED: ' + success.url);
+                stopRetry();
+                return true;
+              }
+              if (now() > Date.parse(deadline)) {
+                summary('Deadline reached without a successful build. Check TestFlight and backup treatment plan.');
+                stopRetry();
+                return true;
+              }
+              return false;
+            }
 
-          # Do not dispatch another build while one is queued or running.
-          if jq -e 'any(.[]; .status != "completed")' <<< "$recent" >/dev/null; then
-            echo 'A Loop build is already queued or running; skipping.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+            function isStaleQueued(run) {
+              const lastActivity = Math.max(Date.parse(run.created_at), Date.parse(run.updated_at));
+              return run.status === 'queued' && Number.isFinite(lastActivity) && now() - lastActivity >= STALE_MS;
+            }
 
-          last_run=$(jq -r '.[0].databaseId // empty' <<< "$recent")
-          if [ -n "$last_run" ]; then
-            # Only retry the known infrastructure failure: Build never got a Mac runner.
-            jobs=$(gh api "repos/$REPO/actions/runs/$last_run/jobs?per_page=100")
-            if ! jq -e '[.jobs[] | select(.name == "Build" and .status == "completed" and .conclusion == "cancelled" and (.runner_id == null or .runner_id == 0))] | length > 0' <<< "$jobs" >/dev/null; then
-              echo "::error::Last build did not have the expected missing-runner failure. Investigate: https://github.com/$REPO/actions/runs/$last_run"
-              echo 'Stopping automated retries to avoid masking real build/signing errors.' >> "$GITHUB_STEP_SUMMARY"
-              gh workflow disable retry_loop_until_success.yml --repo "$REPO"
-              exit 1
-            fi
-          fi
+            function cancel(id, method) {
+              try {
+                gh(['api', '--method', 'POST', runPath(id) + '/' + method]);
+                summary('Requested ' + method + ' for run ' + id + '.');
+              } catch (error) {
+                warn(method + ' request failed for run ' + id + '; rechecking status.');
+              }
+            }
 
-          # Existing LoopWorkspace sometimes disables this workflow after runner failures.
-          gh workflow enable build_loop.yml --repo "$REPO"
-          gh workflow run build_loop.yml --repo "$REPO" --ref main
-          echo 'Started one new Loop build.' >> "$GITHUB_STEP_SUMMARY"
+            async function waitForCompletion(id, attempts) {
+              let run = getRun(id);
+              for (let i = 0; i < attempts && run.status !== 'completed'; i++) {
+                await sleep(5000);
+                run = getRun(id);
+              }
+              return run;
+            }
+
+            let runs = listRuns();
+            if (shouldStop(runs)) return;
+
+            // Recover at most one stale, jobless queue entry per invocation.
+            // Never cancel a run containing jobs, or a run that is in progress.
+            for (const entry of campaign(runs).filter(run => run.status === 'queued')) {
+              const id = entry.databaseId;
+              const run = getRun(id);
+              if (!isStaleQueued(run) || !jobless(getJobs(id))) continue;
+              if (!isStaleQueued(getRun(id))) continue;
+
+              summary('Run ' + id + ' has been queued for at least 60 minutes with no jobs.');
+              cancel(id, 'cancel');
+              let result = await waitForCompletion(id, 6);
+
+              // Force-cancel only if normal cancellation did not finish, and the
+              // run is still queued with no jobs. Recheck immediately before POST.
+              if (result.status === 'queued' && jobless(getJobs(id)) && getRun(id).status === 'queued') {
+                cancel(id, 'force-cancel');
+                result = await waitForCompletion(id, 12);
+              }
+
+              if (result.status === 'completed' && result.conclusion === 'cancelled' && jobless(getJobs(id))) {
+                cancelledHere.add(id);
+                summary('Confirmed cancellation of jobless run ' + id + '.');
+              } else if (result.status !== 'completed') {
+                summary('Run ' + id + ' has not completed yet; will recheck on the next hourly trigger.');
+              }
+              break;
+            }
+
+            // Refresh before deciding to dispatch. A cancelled request alone is not
+            // enough; no active run may remain, including runs outside this campaign.
+            runs = listRuns();
+            if (shouldStop(runs)) return;
+            if (active(runs).length > 0) {
+              summary('A Loop build is already queued or running; skipping.');
+              return;
+            }
+
+            const last = campaign(runs)[0];
+            if (last) {
+              const jobs = getJobs(last.databaseId);
+              const missingRunner = jobs.jobs.some(job =>
+                job.name === 'Build' && job.status === 'completed' && job.conclusion === 'cancelled' &&
+                (job.runner_id === null || job.runner_id === 0 || job.runner_id === undefined)
+              );
+              // Also recognize a stale jobless cancellation after a later invocation
+              // (e.g. when GitHub takes longer than our bounded cancellation poll).
+              const queuedFor = Date.parse(last.updatedAt) - Date.parse(last.createdAt);
+              const staleCancelled = last.conclusion === 'cancelled' && jobless(jobs) &&
+                (cancelledHere.has(last.databaseId) || queuedFor >= STALE_MS);
+
+              if (!missingRunner && !staleCancelled) {
+                summary('Stopping automated retries to avoid masking real build/signing errors. Investigate: ' + last.url);
+                stopRetry();
+                throw new Error('Last build does not match a known retryable infrastructure failure.');
+              }
+            }
+
+            // LoopWorkspace sometimes disables this workflow after runner failures.
+            gh(['workflow', 'enable', 'build_loop.yml', '--repo', repo]);
+
+            // Check once more after enabling, in case a build was started meanwhile.
+            runs = listRuns();
+            if (shouldStop(runs)) return;
+            if (active(runs).length > 0) {
+              summary('A Loop build was started meanwhile; skipping.');
+              return;
+            }
+            if (campaign(runs)[0]?.databaseId !== last?.databaseId) {
+              summary('Build history changed meanwhile; will re-evaluate on the next trigger.');
+              return;
+            }
+            gh(['workflow', 'run', 'build_loop.yml', '--repo', repo, '--ref', 'main']);
+            summary('Started one new Loop build.');
+          }
+
+          if (require.main === module || module.id === '[stdin]') {
+            const { GH_TOKEN, REPO, SINCE, DEADLINE, GITHUB_STEP_SUMMARY } = process.env;
+            if (!GH_TOKEN) throw new Error('Secret GH_PAT is missing.');
+            retryLoop({
+              gh: args => execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }),
+              summary: message => {
+                console.log(message);
+                appendFileSync(GITHUB_STEP_SUMMARY, message + '\n');
+              },
+              warn: message => console.warn('::warning::' + message),
+              now: Date.now,
+              sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+              repo: REPO,
+              since: SINCE,
+              deadline: DEADLINE
+            }).catch(error => {
+              console.error('::error::' + error.message);
+              process.exitCode = 1;
+            });
+          }
+          module.exports = { retryLoop };
+          NODE
