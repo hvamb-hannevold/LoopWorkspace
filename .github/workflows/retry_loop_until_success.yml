@@ -67,6 +67,19 @@ jobs:
               return run.status === 'queued' && Number.isFinite(lastActivity) && now() - lastActivity >= STALE_MS;
             }
 
+            // Explicit exception for the GitHub ghost reported on 30 Dec 2026.
+            // The cancel and force-cancel APIs returned HTTP 409 ("not been
+            // queued yet") for this run. Never ignore any other run, or this
+            // run itself if it starts acquiring jobs.
+            function withoutVerifiedGhost(runs) {
+              const ghost = runs.find(run => run.databaseId === 52653321343 && run.status === 'queued');
+              if (!ghost) return runs;
+              const id = ghost.databaseId;
+              if (!isStaleQueued(getRun(id)) || !jobless(getJobs(id)) || !isStaleQueued(getRun(id))) return runs;
+              summary('Ignoring explicitly approved, stale jobless run ' + id + '.');
+              return runs.filter(run => run.databaseId !== id);
+            }
+
             function cancel(id, method) {
               try {
                 gh(['api', '--method', 'POST', runPath(id) + '/' + method]);
@@ -85,7 +98,7 @@ jobs:
               return run;
             }
 
-            let runs = listRuns();
+            let runs = withoutVerifiedGhost(listRuns());
             if (shouldStop(runs)) return;
 
             // Recover at most one stale, jobless queue entry per invocation.
@@ -118,7 +131,7 @@ jobs:
 
             // Refresh before deciding to dispatch. A cancelled request alone is not
             // enough; no active run may remain, including runs outside this campaign.
-            runs = listRuns();
+            runs = withoutVerifiedGhost(listRuns());
             if (shouldStop(runs)) return;
             if (active(runs).length > 0) {
               summary('A Loop build is already queued or running; skipping.');
@@ -149,7 +162,7 @@ jobs:
             gh(['workflow', 'enable', 'build_loop.yml', '--repo', repo]);
 
             // Check once more after enabling, in case a build was started meanwhile.
-            runs = listRuns();
+            runs = withoutVerifiedGhost(listRuns());
             if (shouldStop(runs)) return;
             if (active(runs).length > 0) {
               summary('A Loop build was started meanwhile; skipping.');
